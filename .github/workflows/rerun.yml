@@ -1,0 +1,26 @@
+name: Retry failed downloads
+# Started by places.yml when some download jobs failed (Geofabrik sometimes refuses a runner's IP).
+# Waits for that run to finish, then re-runs only its failed jobs on fresh runners.
+on:
+  workflow_dispatch:
+    inputs:
+      run_id:
+        required: true
+permissions:
+  actions: write
+jobs:
+  rerun:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - env:
+          GH_TOKEN: ${{ github.token }}
+          RUN: ${{ github.event.inputs.run_id }}
+        run: |
+          for i in $(seq 1 55); do
+            s=$(gh api "repos/${GITHUB_REPOSITORY}/actions/runs/$RUN" --jq .status)
+            [ "$s" = "completed" ] && break
+            sleep 60
+          done
+          sleep 30
+          gh api -X POST "repos/${GITHUB_REPOSITORY}/actions/runs/$RUN/rerun-failed-jobs"

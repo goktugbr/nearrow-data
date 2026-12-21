@@ -1,0 +1,121 @@
+name: Places (OSM)
+on:
+  schedule:
+    - cron: "0 1 * * 1"   # every Monday 04:00 TR time (public repo: Actions minutes are free)
+  workflow_dispatch:
+    inputs:
+      countries:
+        description: "Geofabrik ids for a test, comma separated (e.g. turkey,malta). Empty = whole world"
+        required: false
+permissions:
+  contents: write   # publish to gh-pages of this repo
+  actions: write    # start the retry workflow
+  pages: write      # request a Pages build
+concurrency:
+  group: places
+  cancel-in-progress: true
+jobs:
+  list:
+    runs-on: ubuntu-latest
+    outputs:
+      countries: ${{ steps.l.outputs.countries }}
+    steps:
+      - id: l
+        run: |
+          curl -sfL --retry 5 --retry-all-errors --retry-delay 10 https://download.geofabrik.de/index-v1-nogeom.json -o idx.json
+          # Dünya: kıtaların altındaki ülke dosyaları + Rusya. ABD tek dev dosya yerine eyaletler.
+          # Örtüşen toplu bölgeler atlanır. Matris 256 iş sınırı için bölgeler gruplara bölünür.
+          L=$(python3 -I - "${{ github.event.inputs.countries }}" <<'PY'
+          import json, math, sys
+          f = json.load(open("idx.json"))["features"]
+          want = [x for x in sys.argv[1].split(",") if x]
+          parents = {"africa", "asia", "australia-oceania", "central-america", "europe", "north-america", "south-america", "us"}
+          skip = {"alps", "dach", "britain-and-ireland", "us"}
+          regs = []
+          for x in f:
+              p = x["properties"]
+              if want:
+                  ok = p["id"] in want
+              else:
+                  ok = (p.get("parent") in parents or p["id"] == "russia") and p["id"] not in skip
+              if ok and "pbf" in p.get("urls", {}):
+                  regs.append({"id": p["id"], "parent": p.get("parent", ""), "url": p["urls"]["pbf"]})
+          regs.sort(key=lambda o: o["id"])
+          size = max(1, math.ceil(len(regs) / 150))
+          groups = [{"name": "g%03d-%s" % (i // size, regs[i]["id"]), "items": regs[i:i + size]} for i in range(0, len(regs), size)]
+          print(json.dumps(groups))
+          PY
+          )
+          echo "countries=$L" >> "$GITHUB_OUTPUT"
+          echo "$L"
+  country:
+    needs: list
+    runs-on: ubuntu-latest
+    timeout-minutes: 240
+    strategy:
+      fail-fast: false
+      max-parallel: 4     # be gentle with Geofabrik
+      matrix:
+        group: ${{ fromJson(needs.list.outputs.countries) }}
+    steps:
+      - uses: actions/checkout@v4
+      - run: sudo apt-get update -q && sudo apt-get install -y -q osmium-tool
+      - name: Download and extract
+        env:
+          ITEMS: ${{ toJson(matrix.group.items) }}
+        run: |
+          mkdir -p tsv
+          echo "$ITEMS" | python3 -I -c 'import json,sys; [print(o["id"], o.get("parent") or "-", o["url"]) for o in json.load(sys.stdin)]' > items.txt
+          while read -r id parent url; do
+            echo "== $id"
+            ok=
+            for a in 1 2; do
+              curl -sfL --retry 3 --retry-all-errors --retry-delay 20 -o country.osm.pbf "$url" && { ok=1; break; }
+              sleep 60
+            done
+            # Geofabrik sometimes refuses one runner's IP: fail fast, the retry workflow re-runs this job elsewhere
+            [ -n "$ok" ] || { echo "::error::$id download failed"; exit 1; }
+            osmium tags-filter country.osm.pbf \
+              nwr/amenity=pharmacy,bar,pub,biergarten,nightclub,hospital,clinic,doctors,police,toilets,atm,bank,fuel,fast_food,place_of_worship \
+              nwr/shop=alcohol,wine,beverages,kiosk,convenience,supermarket,mall,department_store \
+              nwr/healthcare=centre nwr/railway=station -O -o selected.osm.pbf
+            rm country.osm.pbf
+            osmium export selected.osm.pbf -f geojsonseq -a type,id -i sparse_file_array -O -o - | python3 -I places/tiles.py extract --region "$id" --parent "$parent" "tsv/${id//\//_}.tsv"
+            rm selected.osm.pbf
+          done < items.txt
+      - uses: actions/upload-artifact@v4
+        with:
+          name: tsv-${{ matrix.group.name }}
+          path: tsv/
+          retention-days: 2
+  merge:
+    needs: [list, country]
+    if: needs.country.result == 'success'   # all regions present, otherwise the old data stays live
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    concurrency:
+      group: publish
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: tsv-*
+          path: tsv
+      - run: mkdir -p site && python3 -I places/tiles.py merge tsv site && du -sh site
+      - name: Publish to gh-pages
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: bash publish.sh site places
+      - name: Request Pages build
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh api -X POST "repos/${GITHUB_REPOSITORY}/pages/builds" || true
+  retry:
+    needs: country
+    if: failure() && github.run_attempt < 4
+    runs-on: ubuntu-latest
+    steps:
+      - env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh workflow run rerun.yml -R "$GITHUB_REPOSITORY" -f run_id=${{ github.run_id }}

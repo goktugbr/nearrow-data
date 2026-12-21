@@ -30,7 +30,8 @@ jobs:
           f = json.load(open("idx.json"))["features"]
           want = [x for x in sys.argv[1].split(",") if x]
           parents = {"africa", "asia", "australia-oceania", "central-america", "europe", "north-america", "south-america", "us"}
-          skip = {"alps", "dach", "britain-and-ireland", "us"}
+          # overlapping aggregates; the US is taken state by state (us-south etc. are aggregates too)
+          skip = {"alps", "dach", "britain-and-ireland", "us", "us-midwest", "us-northeast", "us-pacific", "us-south", "us-west"}
           regs = []
           for x in f:
               p = x["properties"]
@@ -42,7 +43,7 @@ jobs:
                   regs.append({"id": p["id"], "parent": p.get("parent", ""), "url": p["urls"]["pbf"]})
           regs.sort(key=lambda o: o["id"])
           size = max(1, math.ceil(len(regs) / 150))
-          groups = [{"name": "g%03d-%s" % (i // size, regs[i]["id"]), "items": regs[i:i + size]} for i in range(0, len(regs), size)]
+          groups = [{"name": "g%03d-%s" % (i // size, regs[i]["id"].replace("/", "_")), "items": regs[i:i + size]} for i in range(0, len(regs), size)]
           print(json.dumps(groups))
           PY
           )

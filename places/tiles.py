@@ -43,7 +43,7 @@ KOD = {
 }
 # --- Alkol satan marketler (tekel kategorisine birincil olarak girer) ---
 # Market/bakkal varsayılanı "T" (yedek). Aşağıdaki kurallarla alkol sattığı bilinenler "t" olur.
-# 1) OSM etiketi: drink:beer/wine/spirits=yes|retail ya da alcohol=yes -> t; alcohol=no -> asla t.
+# 1) OSM etiketi: drink:beer/wine/spirits=yes|retail ya da alcohol=yes -> t; alcohol=no -> hiç girmez.
 # 2) Marka kuralı ülkeye göre (MARKA_EVET / MARKA_HAYIR).
 # 3) Süpermarketlerin genelde alkol sattığı ülkelerde (ALKOLLU_BOLGE) her süpermarket t;
 #    bakkal/convenience yalnız etiket ya da marka ile.
@@ -62,10 +62,22 @@ MARKA_EVET = {
           "7-eleven", "walmart", "kroger", "target", "costco", "safeway", "whole foods", "trader joe",
           "pyaterochka", "magnit", "perekrestok", "family mart", "familymart", "lawson", "circle k"],
 }
+# Alkol satmadığı bilinen zincirler: tekel kategorisine hiç girmez (yedek "T" olarak da).
+# Aynı kural uygulamada: index.html NOALC / noAlcohol(). katla() edilmiş ada uygulanır.
 MARKA_HAYIR = {
-    "*": ["bim", "a101", "carrefoursa", "şok market", "şok"],  # TR zincirleri (CarrefourSA 2026'da bıraktı)
-    "switzerland": ["migros", "migrolino"],                    # İsviçre Migros alkol satmaz (2022 oylaması)
+    "turkey": re.compile(r"^(sok|bim|file)( ?market\w*)?\b(?!.*\b(tekel|bufe))"
+                         r"|\b(sok market|a ?101|carrefour ?(sa)?|hakmar|tarim kredi|halk ekmek)\b"),
+    "switzerland": re.compile(r"\b(migros|migrolino)\b"),  # İsviçre Migros alkol satmaz (2022 oylaması)
 }
+
+
+def katla(s):
+    """Türkçe harfleri sadeleştirir: "BİM" / "Bim" / "BIM" -> "bim", "ŞOK" -> "sok"."""
+    s = re.sub("[İIı]", "i", s or "").lower().translate(str.maketrans("şçğöü", "scgou"))
+    return re.sub(r"[^a-z0-9]+", " ", s).strip()
+
+
+ALKOL_ETIKET = ("drink:beer", "drink:wine", "drink:spirits", "drink:alcohol", "alcohol")
 
 
 def _marka_eslesir(ad, liste):
@@ -74,16 +86,22 @@ def _marka_eslesir(ad, liste):
     return any(norm(m) in ad for m in liste if m)
 
 
+def alkol_satmaz(t, bolge):
+    """True = alkol satmadığı biliniyor, tekel kategorisinde hiç gösterilmez."""
+    if t.get("alcohol") == "no":
+        return True
+    if any(t.get(k) in ("yes", "retail", "only") for k in ALKOL_ETIKET):
+        return False
+    r = MARKA_HAYIR.get(bolge)
+    return bool(r) and any(r.search(katla(t.get(k))) for k in ("brand", "name", "operator"))
+
+
 def alkol_satar(t, bolge, ust):
     """Market/bakkal için: True = alkol sattığı biliniyor (t), False = yedek (T)."""
-    if t.get("alcohol") == "no":
-        return False
-    for k in ("drink:beer", "drink:wine", "drink:spirits", "drink:alcohol", "alcohol"):
+    for k in ALKOL_ETIKET:
         if t.get(k) in ("yes", "retail", "only"):
             return True
     ad = " ".join(x for x in (t.get("brand", ""), t.get("name", ""), t.get("operator", "")) if x)
-    if _marka_eslesir(ad, MARKA_HAYIR.get(bolge, []) + MARKA_HAYIR["*"]):
-        return False
     if _marka_eslesir(ad, MARKA_EVET.get(bolge, [])):
         return True
     genel = bolge not in ALKOLSUZ_ULKE and (ust in ALKOLLU_KITA or bolge in ALKOLLU_ULKE)
@@ -102,7 +120,9 @@ def kodlar(t, bolge="", ust=""):
     k = []
     if a == "pharmacy":
         k.append("e")
-    if s in ("alcohol", "wine", "beverages", "kiosk"):
+    if alkol_satmaz(t, bolge):
+        pass
+    elif s in ("alcohol", "wine", "beverages", "kiosk"):
         k.append("t")
     elif s in ("convenience", "supermarket"):
         k.append("t" if alkol_satar(t, bolge, ust) else "T")
